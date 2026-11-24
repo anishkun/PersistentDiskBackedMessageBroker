@@ -1,88 +1,69 @@
 package queue;
 
-
-
+import java.io.Closeable;
 import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.channels.FileChannel;
 import java.nio.file.Path;
-import java.nio.file.StandardOpenOption;
-import java.util.ArrayList;
-import java.util.List;
+import java.util.Arrays;
 
 import static java.nio.file.StandardOpenOption.*;
 
-public final class OffsetIndex {
+/**
+ * Maps logical offsets (0, 1, 2, ...) to byte positions in the data file. It holds nothing that
+ * can't be derived from the data file, so a damaged part is dropped on load for the owner to rebuild.
+ */
+public final class OffsetIndex implements Closeable {
 
     private static final int ENTRY_SIZE = 16; // 8 bytes logical + 8 bytes physical
+    private static final int LOAD_BUFFER_SIZE = 4096 * ENTRY_SIZE;
 
     private final FileChannel channel;
 
-    // In-memory sparse index (monotonic)
-    private long[] logicalOffsets = new long[1024];
+    // In-memory index: the array position is the logical offset
     private long[] physicalOffsets = new long[1024];
     private int size = 0;
-    private final ByteBuffer readBuffer  = ByteBuffer.allocate(ENTRY_SIZE);
     private final ByteBuffer writeBuffer = ByteBuffer.allocate(ENTRY_SIZE);
-
-    private void ensureCapacity() {
-        if (size == logicalOffsets.length) {
-            int newCapacity = logicalOffsets.length * 2;
-            logicalOffsets = java.util.Arrays.copyOf(logicalOffsets, newCapacity);
-            physicalOffsets = java.util.Arrays.copyOf(physicalOffsets, newCapacity);
-        }
-    }
 
     public OffsetIndex(Path indexFile) throws IOException {
         this.channel = FileChannel.open(indexFile, CREATE, READ, WRITE);
-        loadExistingEntries();
+        try {
+            loadExistingEntries();
+        } catch (IOException | RuntimeException e) {
+            channel.close();
+            throw e;
+        }
     }
 
     // -------- Startup loading --------
     private void loadExistingEntries() throws IOException {
-        long fileSize = channel.size();
-
-        // Truncate partial entry (crash safety)
-        if (fileSize % ENTRY_SIZE != 0) {
-            channel.truncate(fileSize - (fileSize % ENTRY_SIZE));
-        }
-
-        channel.position(0);
-
-        while (channel.position() < channel.size()) {
-            readBuffer.clear();
-            readFully(readBuffer);
-            readBuffer.flip();
-
-            long logical  = readBuffer.getLong();
-            long physical = readBuffer.getLong();
-
-            // Monotonicity check (defensive)
-            if (size > 0) {
-                long lastLogical = logicalOffsets[size - 1];
-                if (logical <= lastLogical) {
-                    throw new IOException(
-                            "Corrupt index: logical offsets not strictly increasing");
-                }
+        ByteBuffer buffer = ByteBuffer.allocate(LOAD_BUFFER_SIZE);
+        boolean valid = true;
+        while (valid && channel.read(buffer) >= 0) {
+            buffer.flip();
+            while (valid && buffer.remaining() >= ENTRY_SIZE) {
+                long logical = buffer.getLong();
+                long physical = buffer.getLong();
+                valid = logical == size && physical > lastIndexedPhysicalOffset();
+                if (valid) add(physical);
             }
-
-            ensureCapacity();
-            logicalOffsets[size] = logical;
-            physicalOffsets[size] = physical;
-            size++;
+            buffer.compact();
         }
+        truncate(size); // drop a partial entry, or everything from the first invalid one
+    }
+
+    private void add(long physical) {
+        if (size == physicalOffsets.length) {
+            physicalOffsets = Arrays.copyOf(physicalOffsets, size * 2);
+        }
+        physicalOffsets[size++] = physical;
     }
 
     // -------- Append new index entry --------
     public void append(long logicalOffset, long physicalOffset) throws IOException {
-
-        // Enforce monotonicity
-        if (size > 0) {
-            long last = logicalOffsets[size - 1];
-            if (logicalOffset <= last) {
-                throw new IllegalArgumentException(
-                        "Logical offsets must be strictly increasing");
-            }
+        if (logicalOffset != size || physicalOffset <= lastIndexedPhysicalOffset()) {
+            throw new IllegalArgumentException("Expected logical offset " + size + " after physical "
+                    + lastIndexedPhysicalOffset() + ", got " + logicalOffset + " at " + physicalOffset);
         }
 
         writeBuffer.clear();
@@ -90,42 +71,47 @@ public final class OffsetIndex {
         writeBuffer.putLong(physicalOffset);
         writeBuffer.flip();
 
+        long position = (long) size * ENTRY_SIZE;
         while (writeBuffer.hasRemaining()) {
-            channel.write(writeBuffer);
+            position += channel.write(writeBuffer, position);
         }
+        add(physicalOffset);
+    }
 
-        ensureCapacity();
-        logicalOffsets[size] = logicalOffset;
-        physicalOffsets[size] = physicalOffset;
-        size++;
+    // -------- Removing entries --------
+
+    /** Keeps only the first {@code newSize} entries. */
+    void truncate(int newSize) throws IOException {
+        channel.truncate((long) newSize * ENTRY_SIZE);
+        size = newSize;
+    }
+
+    /** Drops entries at or after the given data file position. */
+    void dropPhysicalFrom(long physicalEnd) throws IOException {
+        int keep = size;
+        while (keep > 0 && physicalOffsets[keep - 1] >= physicalEnd) keep--;
+        truncate(keep);
     }
 
     // -------- Lookup: floor(logicalOffset) --------
     public long lookupFloor(long targetLogicalOffset) {
-        int low = 0;
-        int high = size - 1;
+        if (size == 0 || targetLogicalOffset < 0) return -1;
+        return physicalOffsets[(int) Math.min(targetLogicalOffset, size - 1)];
+    }
 
-        long resultPhysical = -1;
-
-        while (low <= high) {
-            int mid = (low + high) >>> 1;
-            long midLogical = logicalOffsets[mid];
-
-            if (midLogical <= targetLogicalOffset) {
-                resultPhysical = physicalOffsets[mid];
-                low = mid + 1;
-            } else {
-                high = mid - 1;
-            }
-        }
-
-        return resultPhysical;
+    long physicalAt(int logicalOffset) {
+        return physicalOffsets[logicalOffset];
     }
 
     public long lastIndexedLogicalOffset() {
-        if (size == 0) return -1;
-        return logicalOffsets[size - 1];
+        return size - 1;
     }
+
+    /** Physical offset of the last entry, or -1 if there are none. */
+    long lastIndexedPhysicalOffset() {
+        return size == 0 ? -1 : physicalOffsets[size - 1];
+    }
+
     public int size() {
         return size;
     }
@@ -134,17 +120,8 @@ public final class OffsetIndex {
         channel.force(false);
     }
 
+    @Override
     public void close() throws IOException {
         channel.close();
     }
-
-    // -------- helpers --------
-    private void readFully(ByteBuffer buf) throws IOException {
-        while (buf.hasRemaining()) {
-            int r = channel.read(buf);
-            if (r < 0)
-                throw new IOException("Unexpected EOF while reading index");
-        }
-    }
 }
-
